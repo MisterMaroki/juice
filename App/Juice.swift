@@ -262,7 +262,7 @@ final class Power: ObservableObject {
         guard v != limit else { return }
         let r = run("/usr/bin/sudo", ["-n", helperPath, "setlimit", String(v)])
         if r.status != 0 { error = "Couldn't set the charge limit. Reinstall the helper." }
-        else { error = nil; limit = v }
+        else { error = nil; limit = v; if v < 100 { UserDefaults.standard.set(v, forKey: "lastLimit") } }
     }
 
     func installHelper() {
@@ -594,21 +594,43 @@ struct Collapsible<Content: View>: View {
     }
 }
 
-struct LevelBar: View {
-    let percent: Int, limit: Int, color: Color
+/// The battery level with the charge limit on it as a knob you drag (40–100%, 1% steps).
+struct LimitBar: View {
+    let percent: Int
+    @Binding var limit: Double
+    let active: Bool          // limit on, or being dragged
+    let enabled: Bool
+    let color: Color
+    let onDrag: () -> Void
+    let onCommit: () -> Void
+
     var body: some View {
         GeometryReader { g in
+            let w = g.size.width, h = g.size.height, track: CGFloat = 10, knob: CGFloat = 18
+            let x = w * CGFloat(limit) / 100
             ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.1))
-                Capsule().fill(color.gradient).frame(width: max(8, g.size.width * CGFloat(percent) / 100))
-                if limit < 100 {
-                    RoundedRectangle(cornerRadius: 1).fill(Color.primary.opacity(0.75))
-                        .frame(width: 2, height: g.size.height + 6)
-                        .offset(x: g.size.width * CGFloat(limit) / 100 - 1)
+                Capsule().fill(Color.primary.opacity(0.1)).frame(height: track)
+                Capsule().fill(color.gradient).frame(width: max(track, w * CGFloat(percent) / 100), height: track)
+                if enabled {
+                    Circle().fill(.white)
+                        .shadow(color: .black.opacity(0.3), radius: 1.5, y: 0.5)
+                        .overlay(Image(systemName: "bolt.fill").font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(active ? Color.green : Color.secondary))
+                        .frame(width: knob, height: knob)
+                        .offset(x: min(max(x - knob / 2, 0), w - knob))
                 }
             }
+            .frame(height: h)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { d in
+                    onDrag()
+                    limit = min(max((d.location.x / w * 100).rounded(), 40), 100)
+                }
+                .onEnded { _ in onCommit() }, including: enabled ? .all : .none)
         }
-        .frame(height: 8)
+        .frame(height: 22)
+        .help(enabled ? "Drag to set the charge limit" : "")
     }
 }
 
@@ -631,39 +653,6 @@ struct ModeTile: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
-    }
-}
-
-/// Control Centre-style slider: a filled capsule with a knob, 1% steps, drag anywhere.
-struct LimitSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let active: Bool
-    let onCommit: () -> Void
-
-    var body: some View {
-        GeometryReader { g in
-            let h = g.size.height, w = g.size.width
-            let frac = (value - range.lowerBound) / (range.upperBound - range.lowerBound)
-            let fill = h + (w - h) * frac
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.1))
-                Capsule().fill(active ? AnyShapeStyle(Color.green.gradient) : AnyShapeStyle(Color.primary.opacity(0.22)))
-                    .frame(width: fill)
-                Image(systemName: "bolt.fill").font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.white.opacity(active ? 0.9 : 0.5)).padding(.leading, 8)
-                Circle().fill(.white).shadow(color: .black.opacity(0.25), radius: 1.5, y: 0.5)
-                    .frame(width: h - 4, height: h - 4).offset(x: fill - h + 2)
-            }
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { d in
-                    let f = min(max((d.location.x - h / 2) / (w - h), 0), 1)
-                    value = (range.lowerBound + f * (range.upperBound - range.lowerBound)).rounded()
-                }
-                .onEnded { _ in onCommit() })
-        }
-        .frame(height: 22)
     }
 }
 
@@ -761,7 +750,6 @@ struct PanelContent: View {
             hero
             if !p.helperInstalled { installCard }
             modes
-            limitCard
             flowCard
             energyAppsCard
             memoryCard
@@ -813,9 +801,42 @@ struct PanelContent: View {
                         }
                     }
                 }
-                LevelBar(percent: p.percent, limit: dragging ? Int(sliderLimit) : p.limit, color: levelColor)
+                LimitBar(percent: p.percent, limit: $sliderLimit, active: limitOn || dragging,
+                         enabled: p.helperInstalled, color: levelColor,
+                         onDrag: { dragging = true },
+                         onCommit: { dragging = false; p.chooseLimit(Int(sliderLimit)) })
+                    .padding(.top, -4)
+                limitRow
             }
         }
+    }
+
+    private var limitOn: Bool { p.limit < 100 || p.topUpRestore > 0 }
+
+    private var limitText: String {
+        if dragging { return sliderLimit < 100 ? "Stop charging at \(Int(sliderLimit))%" : "No charge limit" }
+        if p.topUpRestore > 0 { return "Charging to 100% once, then back to \(p.topUpRestore)%" }
+        if limitOn { return "Limit \(p.limit)% · charges again at \(p.limit - 3)%" }
+        return "No charge limit · drag the knob to set one"
+    }
+
+    private var limitRow: some View {
+        HStack(spacing: 8) {
+            Text(limitText)
+                .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if p.topUpRestore > 0 {
+                Button("Cancel") { p.cancelTopUp() }.buttonStyle(.bordered).controlSize(.mini)
+            } else if limitOn, p.onAC {
+                Button("Charge to Full Once") { p.topUp() }.buttonStyle(.bordered).controlSize(.mini)
+            }
+            Toggle("", isOn: Binding(get: { limitOn }, set: { p.chooseLimit($0 ? (UserDefaults.standard.object(forKey: "lastLimit") as? Int ?? 80) : 100) }))
+                .toggleStyle(.switch).labelsHidden().controlSize(.mini)
+                .help("Charge limit")
+        }
+        .disabled(!p.helperInstalled)
+        .opacity(p.helperInstalled ? 1 : 0.5)
     }
 
     private var installCard: some View {
@@ -836,43 +857,6 @@ struct PanelContent: View {
         }
         .disabled(!p.helperInstalled)
         .opacity(p.helperInstalled ? 1 : 0.5)
-    }
-
-    private var limitCard: some View {
-        let on = p.limit < 100 || p.topUpRestore > 0
-        return Card {
-            VStack(spacing: 10) {
-                HStack {
-                    CardTitle(symbol: "battery.75percent", title: "Charge Limit")
-                    Spacer()
-                    Text(on || dragging ? "\(Int(sliderLimit))%" : "Off")
-                        .font(.system(size: 13, weight: .semibold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(on || dragging ? Color.primary : Color.secondary)
-                        .contentTransition(.numericText())
-                    Toggle("", isOn: Binding(get: { on }, set: { p.chooseLimit($0 ? Int(min(sliderLimit, 99)) : 100) }))
-                        .toggleStyle(.switch).labelsHidden().controlSize(.mini)
-                }
-                LimitSlider(value: $sliderLimit, range: 40...100, active: on || dragging) {
-                    dragging = false
-                    p.chooseLimit(Int(sliderLimit))
-                }
-                .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in dragging = true })
-                HStack(alignment: .center, spacing: 8) {
-                    Text(p.topUpRestore > 0 ? "Charging to 100% once, then back to \(p.topUpRestore)%."
-                         : on ? "Stops charging at \(p.limit)%, starts again at \(p.limit - 3)%."
-                         : "No limit. The battery charges to 100%.")
-                        .font(.system(size: 11)).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if p.topUpRestore > 0 {
-                        Button("Cancel") { p.cancelTopUp() }.buttonStyle(.bordered).controlSize(.mini)
-                    } else if on, p.onAC {
-                        Button("Charge to Full Once") { p.topUp() }.buttonStyle(.bordered).controlSize(.mini)
-                    }
-                }
-            }
-        }
-        .disabled(!p.helperInstalled)
     }
 
     // MARK: Energy flow
@@ -1056,7 +1040,7 @@ struct PanelContent: View {
         }
     }
 
-    private func syncSlider() { if p.limit < 100 { sliderLimit = Double(p.limit) } }
+    private func syncSlider() { sliderLimit = Double(p.limit) }
 }
 
 private struct HeightKey: PreferenceKey {
@@ -1109,6 +1093,8 @@ struct JuiceApp: App {
                 if let l = value("--level").flatMap(Int.init) { p.percent = l; p.rawMAh = p.rawMaxMAh * Double(l) / 100 }
                 if let l = value("--limit").flatMap(Int.init) { p.limit = l }
                 p.onAC = w > 0; p.charging = w > 0; p.batteryW = w; p.rateW = w
+                if w > 0 { p.adapterW = p.systemW + w * 1.05 }
+                p.updateFlows()
             }
             let view = PanelContent(p: p, expandAll: args.contains("--expand"), drill: value("--drill").flatMap(Int.init))
             let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
