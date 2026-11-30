@@ -18,7 +18,9 @@ final class Power: ObservableObject {
     @Published var parts = ComponentPower()
     @Published var cpu = CPULoad()
     @Published var mem = MemInfo()
-    @Published var minutesLeft: Int?
+    @Published var minutesLeft: Int?      // the gauge's own long-run average; fallback only
+    @Published var rateW = 0.0            // battery power smoothed over ~15 s, for "at this rate" estimates
+    var rawMAh = 0.0, rawMaxMAh = 0.0, packV = 0.0
     @Published var tempC: Double?
     @Published var cycles: Int?
     @Published var health: Int?
@@ -123,6 +125,9 @@ final class Power: ObservableObject {
                 let t = num(gaugeCharging ? "AvgTimeToFull" : "AvgTimeToEmpty") ?? 65535
                 minutesLeft = (t > 0 && t < 6000) ? Int(t) : nil
                 tempC = num("Temperature").map { $0 / 100 }
+                rawMAh = num("AppleRawCurrentCapacity") ?? 0
+                rawMaxMAh = num("AppleRawMaxCapacity") ?? 0
+                packV = (num("Voltage") ?? 0) / 1000
                 cycles = num("CycleCount").map { Int($0) }
                 if let raw = num("AppleRawMaxCapacity"), let design = num("DesignCapacity"), design > 0 {
                     health = min(100, Int((raw / design * 100).rounded()))
@@ -143,6 +148,8 @@ final class Power: ObservableObject {
         batteryW = abs(batt) < 0.05 ? 0 : batt
         charging = onAC && batteryW > 0.2
         if onAC && !charging { minutesLeft = nil }
+        // Smooth the live figure so the estimates don't jump every second; start over when the direction flips.
+        if (rateW > 0) != (batteryW > 0) || rateW == 0 { rateW = batteryW } else { rateW += (batteryW - rateW) / 15 }
         updateFlows()
     }
 
@@ -329,10 +336,47 @@ final class Power: ObservableObject {
         return "battery.75percent"
     }
 
+    // MARK: Time at this rate
+
+    /// The level charging stops at right now: 100 during a one-off full charge, otherwise the limit.
+    var chargeTarget: Int { topUpRestore > 0 ? 100 : limit }
+
+    /// Minutes to reach `pct` if the battery keeps charging at the current rate.
+    func minutesToCharge(to pct: Int) -> Int? {
+        guard charging, rateW > 0.2, rawMaxMAh > 0, packV > 0 else { return nil }
+        let wh = (rawMaxMAh * Double(pct) / 100 - rawMAh) / 1000 * packV
+        guard wh > 0 else { return nil }
+        return Int((wh / rateW * 60).rounded(.up))
+    }
+
+    /// Minutes until empty if the battery keeps draining at the current rate.
+    var minutesToEmpty: Int? {
+        guard !charging, rateW < -0.2, rawMAh > 0, packV > 0 else { return nil }
+        return Int((rawMAh / 1000 * packV / -rateW * 60).rounded())
+    }
+
+    static func duration(_ m: Int) -> String {
+        if m >= 6000 { return "99h+" }
+        return m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
+    }
+
     var timeText: (value: String, label: String)? {
+        if charging {
+            let target = chargeTarget
+            if let m = minutesToCharge(to: target) {
+                return (Self.duration(m), target < 100 ? "to \(target)% at this rate" : "to full at this rate")
+            }
+        } else if let m = minutesToEmpty {
+            return (Self.duration(m), "to empty at this rate")
+        }
         guard let m = minutesLeft else { return nil }
-        let s = m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
-        return (s, charging ? "until full" : "remaining")
+        return (Self.duration(m), charging ? "until full" : "remaining")
+    }
+
+    /// When charging to a limit, how long a full charge would take at the same rate.
+    var fullText: String? {
+        guard charging, chargeTarget < 100, let m = minutesToCharge(to: 100) else { return nil }
+        return "100% in \(Self.duration(m))"
     }
 
     var statusImage: NSImage {
@@ -760,6 +804,9 @@ struct PanelContent: View {
                         if let t = p.timeText {
                             Text(t.value).font(.system(size: 20, weight: .semibold, design: .rounded).monospacedDigit())
                             Text(t.label).font(.system(size: 11)).foregroundStyle(.secondary)
+                            if let f = p.fullText {
+                                Text(f).font(.system(size: 11).monospacedDigit()).foregroundStyle(.tertiary)
+                            }
                         } else {
                             Text(wattText(p.systemW)).font(.system(size: 20, weight: .semibold, design: .rounded).monospacedDigit())
                             Text("system load").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -1057,6 +1104,12 @@ struct JuiceApp: App {
             Thread.sleep(forTimeInterval: 1)
             p.refresh()
             p.procs = AppEnergy.sample()
+            // Fake a battery state for checking the time estimates: --rate W (+ charging, - draining) [--level %] [--limit %]
+            if let w = value("--rate").flatMap(Double.init) {
+                if let l = value("--level").flatMap(Int.init) { p.percent = l; p.rawMAh = p.rawMaxMAh * Double(l) / 100 }
+                if let l = value("--limit").flatMap(Int.init) { p.limit = l }
+                p.onAC = w > 0; p.charging = w > 0; p.batteryW = w; p.rateW = w
+            }
             let view = PanelContent(p: p, expandAll: args.contains("--expand"), drill: value("--drill").flatMap(Int.init))
             let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
             let win = NSWindow(contentRect: NSRect(origin: NSPoint(x: -4000, y: -4000), size: host.fittingSize),
